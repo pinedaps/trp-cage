@@ -355,14 +355,14 @@ def _make_Isnr_fig(w, h):
     return fig, ax_I, ax_snr
 
 
-def _style_pair(ax_I, ax_snr, title=None):
+def _style_pair(ax_I, ax_snr, title=None, ylabel_I=r'$I(q)$ [a.u.]'):
     axes = [ax_I] if ax_snr is None else [ax_I, ax_snr]
     for ax in axes:
         ax.set_xscale('log')
         ax.set_yscale('log')
         ax.grid(True, alpha=A_GRID)
         ax.tick_params(labelsize=FS_TK)
-    ax_I.set_ylabel(r'$I(q)$ [a.u.]', fontsize=FS_LBL)
+    ax_I.set_ylabel(ylabel_I, fontsize=FS_LBL)
     if ax_snr is not None:
         ax_snr.set_ylabel(r'$I(q)\,/\,\sigma(q)$', fontsize=FS_LBL)
         ax_snr.set_xlabel(r'$q$ [$\mathrm{\AA}^{-1}$]', fontsize=FS_LBL)
@@ -406,6 +406,26 @@ def make_data_dir(folder: Path, suffix: str = '', ts: str = '') -> Path:
     base = folder / f'processed_saxs{suffix}{ts}'
     base.mkdir(parents=True, exist_ok=True)
     return base
+
+
+def _fit_ylim_to_xlim(ax, margin_decades: float = 0.12):
+    """
+    After ax.set_xlim() has been called, re-compute y limits from only the
+    data points that fall within the current x window.  Works on log-y axes.
+    """
+    xlo, xhi = ax.get_xlim()
+    ylo, yhi = np.inf, -np.inf
+    for line in ax.get_lines():
+        xd = np.asarray(line.get_xdata(), dtype=float)
+        yd = np.asarray(line.get_ydata(), dtype=float)
+        m = (xd >= xlo) & (xd <= xhi) & np.isfinite(yd) & (yd > 0)
+        if m.any():
+            ylo = min(ylo, float(yd[m].min()))
+            yhi = max(yhi, float(yd[m].max()))
+    if np.isfinite(ylo) and np.isfinite(yhi) and ylo < yhi:
+        log_lo = np.log10(ylo) - margin_decades
+        log_hi = np.log10(yhi) + margin_decades
+        ax.set_ylim(10 ** log_lo, 10 ** log_hi)
 
 
 def _zoom_mask(q: np.ndarray, I: np.ndarray,
@@ -914,17 +934,21 @@ def plot_stitched_overlay_zoom(results: list, outdir: Path,
 
 
 def _save_grouped_overlay(relabelled: list, title: str, stem: str, outdir: Path,
-                           xlim=None, ylim=None, datdir: Path | None = None):
+                           xlim=None, ylim=None, datdir: Path | None = None,
+                           ylabel_I=r'$I(q)$ [a.u.]'):
     """Draw one grouped overlay and save; optionally zoom with fixed axis limits."""
     fig, ax_I, ax_snr = _make_Isnr_fig(8, 9)
     _plot_stitched_overlay_core(relabelled, ax_I, ax_snr)
-    _style_pair(ax_I, ax_snr, title=title)
+    _style_pair(ax_I, ax_snr, title=title, ylabel_I=ylabel_I)
     if xlim is not None:
         ax_I.set_xlim(*xlim)
         if ax_snr is not None:
             ax_snr.set_xlim(*xlim)
     if ylim is not None:
         ax_I.set_ylim(*ylim)
+    elif xlim is not None:
+        _fit_ylim_to_xlim(ax_I)
+        ax_I.set_ylim(top=1e-3)
     ax_I.legend(fontsize=FS_LEG, frameon=True)
     fig.tight_layout(pad=0.2)
     out = outdir / f'{stem}.png'
@@ -981,6 +1005,114 @@ def plot_stitched_by_sample(results: list, outdir: Path,
         _save_grouped_overlay(relabelled, f'Stitched — {ident} (zoom)',
                               _safe(ident), bs_zoom_dir,
                               xlim=_GRP_XLIM, ylim=_GRP_YLIM, datdir=d_zoom)
+
+
+_NORM_YLABEL = r'$I(q)\,/\,c$ [a.u.·mL/mg]'
+
+
+def plot_conc_norm_suite(results: list, outdir: Path,
+                          datdir: Path | None = None):
+    """
+    Full suite of concentration-normalised I(q)/c overlay plots, mirroring
+    the stitched overlay architecture:
+
+      outdir/stitched_conc_norm.png          — all TC samples overlaid
+      outdir/stitched_conc_norm_zoom.png     — same, q/I zoom window
+      outdir/by_temperature_norm/            — one plot per temperature
+      outdir/by_temperature_norm_zoom/
+      outdir/by_sample_norm/                 — one plot per sample identity
+      outdir/by_sample_norm_zoom/
+    """
+    tc = [(q, I, sig, joins, lbl, ident, t, c)
+          for q, I, sig, joins, lbl, ident, t, c in results
+          if c is not None and c > 0]
+    if not tc:
+        return
+
+    # Pre-normalise I and sig by concentration
+    norm = [(q, I / c, sig / c, joins, lbl, ident, t, c)
+            for q, I, sig, joins, lbl, ident, t, c in tc]
+
+    # Shared zoom y limits — computed once from ALL norm data within xlim so
+    # every zoom plot in this folder uses identical axes for direct comparison.
+    xlo, xhi = _GRP_XLIM
+    _ylo = np.inf
+    for q, I_n, *_ in norm:
+        m = (q >= xlo) & (q <= xhi) & (I_n > 0) & np.isfinite(I_n)
+        if m.any():
+            _ylo = min(_ylo, float(I_n[m].min()))
+    if np.isfinite(_ylo):
+        _zoom_ylo = 10 ** (np.log10(_ylo) - 0.15)
+    else:
+        _zoom_ylo = 1e-7
+    zoom_ylim = (_zoom_ylo, 1e-3)
+
+    # 1. All-samples overlay
+    fig, ax_I, ax_snr = _make_Isnr_fig(8, 9)
+    _plot_stitched_overlay_core(norm, ax_I, ax_snr)
+    _style_pair(ax_I, ax_snr, title='Stitched I(q)/c — all samples',
+                ylabel_I=_NORM_YLABEL)
+    ax_I.legend(fontsize=FS_LEG, frameon=True)
+    fig.tight_layout(pad=0.2)
+    out = outdir / 'stitched_conc_norm.png'
+    fig.savefig(out, dpi=DPI, bbox_inches='tight')
+    plt.close(fig)
+    print(f'    {out.name}')
+
+    # 2. Zoom overlay
+    fig, ax_I, ax_snr = _make_Isnr_fig(8, 9)
+    _plot_stitched_overlay_core(norm, ax_I, ax_snr)
+    _style_pair(ax_I, ax_snr, title='Stitched I(q)/c — zoom',
+                ylabel_I=_NORM_YLABEL)
+    ax_I.set_xlim(*_GRP_XLIM)
+    ax_I.set_ylim(*zoom_ylim)
+    ax_I.legend(fontsize=FS_LEG, frameon=True)
+    fig.tight_layout(pad=0.2)
+    out = outdir / 'stitched_conc_norm_zoom.png'
+    fig.savefig(out, dpi=DPI, bbox_inches='tight')
+    plt.close(fig)
+    print(f'    {out.name}')
+
+    # 3 & 4. By temperature (full + zoom)
+    by_temp: dict[str, list] = {}
+    for item in norm:
+        by_temp.setdefault(item[6], []).append(item)
+    if len(by_temp) >= 2:
+        bt_dir      = ensure(outdir / 'by_temperature_norm')
+        bt_zoom_dir = ensure(outdir / 'by_temperature_norm_zoom')
+        for t, items in sorted(by_temp.items()):
+            relabelled = [(q, I, s, j, ident, ident, tt)
+                          for (q, I, s, j, _lbl, ident, tt, *_) in items]
+            _save_grouped_overlay(relabelled, f'I(q)/c — {t}',
+                                  _safe(t), bt_dir, ylabel_I=_NORM_YLABEL)
+            _save_grouped_overlay(relabelled, f'I(q)/c — {t} (zoom)',
+                                  _safe(t), bt_zoom_dir,
+                                  xlim=_GRP_XLIM, ylim=zoom_ylim,
+                                  ylabel_I=_NORM_YLABEL)
+
+    # 5 & 6. By sample (full + zoom)
+    by_ident: dict[str, list] = {}
+    for item in norm:
+        by_ident.setdefault(item[5], []).append(item)
+    if len(by_ident) >= 2:
+        bs_dir      = ensure(outdir / 'by_sample_norm')
+        bs_zoom_dir = ensure(outdir / 'by_sample_norm_zoom')
+        for ident, items in sorted(by_ident.items()):
+            relabelled = [(q, I, s, j, tt, ident, tt)
+                          for (q, I, s, j, _lbl, ident, tt, *_) in items]
+            _save_grouped_overlay(relabelled, f'I(q)/c — {ident}',
+                                  _safe(ident), bs_dir, ylabel_I=_NORM_YLABEL)
+            _save_grouped_overlay(relabelled, f'I(q)/c — {ident} (zoom)',
+                                  _safe(ident), bs_zoom_dir,
+                                  xlim=_GRP_XLIM, ylim=zoom_ylim,
+                                  ylabel_I=_NORM_YLABEL)
+
+    # Save normalised .dat files
+    if datdir is not None:
+        norm_dat = ensure(datdir / 'conc_norm')
+        for q, I, sig, _joins, lbl, _ident, _t, c in tc:
+            save_dat(norm_dat / f'{_safe(lbl)}_norm.dat', q, I / c, sig / c,
+                     f'{lbl} / {c:.4g} mg/mL')
 
 
 def plot_stitched_individual(q_m, I_m, sig_m, joins,
@@ -1157,7 +1289,8 @@ def plot_sq_by_concentration(sq_results: list, outdir: Path):
 
 def _guinier_fail(n: int = 0) -> dict:
     return dict(I0=np.nan, I0_err=np.nan, Rg=np.nan, Rg_err=np.nan,
-                qRg_max=np.nan, q_lo=np.nan, q_hi=np.nan, n_pts=n, valid=False)
+                qRg_max=np.nan, q_lo=np.nan, q_hi=np.nan, n_pts=n, valid=False,
+                q_lo_masked=None)
 
 
 def guinier_fit(q: np.ndarray, I: np.ndarray, sigI: np.ndarray,
@@ -1168,9 +1301,13 @@ def guinier_fit(q: np.ndarray, I: np.ndarray, sigI: np.ndarray,
 
     SNR cut (I/σ ≥ snr_min) and 3-MAD sigma-clip on ln I remove noisy/artefact
     points.  After an initial fit the range is trimmed to q·Rg < 1.3 and the
-    fit is repeated if needed.
+    fit is repeated if needed.  A second auto-detection pass identifies
+    consecutive low-q points that deviate upward from the fitted line (aggregation
+    artefacts), excludes them, and refits.  Masked points are stored in
+    q_lo_masked for grey-shadow display in _plot_guinier.
 
-    Returns dict: I0, I0_err, Rg [Å], Rg_err, qRg_max, q_lo, q_hi, n_pts, valid.
+    Returns dict: I0, I0_err, Rg [Å], Rg_err, qRg_max, q_lo, q_hi, n_pts,
+                  valid, q_lo_masked.
     """
     def _do_fit(q_w, I_w, sig_w):
         lnI = np.log(I_w)
@@ -1182,7 +1319,6 @@ def guinier_fit(q: np.ndarray, I: np.ndarray, sigI: np.ndarray,
                 q_w, I_w, sig_w, lnI = q_w[ok], I_w[ok], sig_w[ok], lnI[ok]
         if len(q_w) < 3:
             return None
-        # weights ∝ 1/σ(ln I) = I/σI  (np.polyfit squares them internally)
         w = I_w / sig_w
         try:
             cf, cov = np.polyfit(q_w ** 2, lnI, 1, w=w, cov=True)
@@ -1200,28 +1336,69 @@ def guinier_fit(q: np.ndarray, I: np.ndarray, sigI: np.ndarray,
                     q_lo=float(q_w.min()), q_hi=float(q_w.max()),
                     n_pts=len(q_w), valid=True)
 
+    def _fit_trimmed(mask_in):
+        """Fit + auto-trim to q·Rg < 1.3; returns None on failure."""
+        q_w, I_w, sig_w = q[mask_in], I[mask_in], sigI[mask_in]
+        if len(q_w) < 3:
+            return None
+        r = _do_fit(q_w, I_w, sig_w)
+        if r is None:
+            return None
+        q_valid = 1.3 / r['Rg']
+        if r['q_hi'] > q_valid:
+            m2 = mask_in & (q <= q_valid)
+            if m2.sum() >= 3:
+                r2 = _do_fit(q[m2], I[m2], sigI[m2])
+                if r2 is not None:
+                    return r2
+        return r
+
     mask = ((q <= q_max) & (I > 0) &
             np.isfinite(I) & np.isfinite(sigI) & (sigI > 0))
     if snr_min > 0:
         mask &= (I / sigI) >= snr_min
 
-    q_w, I_w, sig_w = q[mask], I[mask], sigI[mask]
-    if len(q_w) < 3:
+    if mask.sum() < 3:
         return _guinier_fail(int(mask.sum()))
 
-    r = _do_fit(q_w, I_w, sig_w)
+    r = _fit_trimmed(mask)
     if r is None:
         return _guinier_fail(int(mask.sum()))
 
-    # Trim to q·Rg < 1.3 and refit if range was too generous
-    q_valid = 1.3 / r['Rg']
-    if r['q_hi'] > q_valid:
-        mask2 = mask & (q <= q_valid)
-        q_w2, I_w2, sig_w2 = q[mask2], I[mask2], sigI[mask2]
-        if len(q_w2) >= 3:
-            r2 = _do_fit(q_w2, I_w2, sig_w2)
-            if r2 is not None:
-                return r2
+    # Auto-detect consecutive low-q aggregation artefacts: points at the low-q
+    # end that lie above the fitted Guinier line by more than 1 std of residuals.
+    sort_idx = np.argsort(q[mask])
+    q_all = q[mask][sort_idx]
+    I_all = I[mask][sort_idx]
+    lnI_fit = np.log(r['I0']) - r['Rg'] ** 2 / 3.0 * q_all ** 2
+    res = np.log(I_all) - lnI_fit
+    fin = np.isfinite(res)
+    res_std = float(np.std(res[fin])) if fin.sum() > 1 else 0.0
+
+    q_lo_masked = None
+    if res_std > 0:
+        thresh = max(2.0 * res_std, 0.2)   # require clear upward deviation
+        # Need ≥2 consecutive above-threshold points from low-q end
+        run = 0
+        q_run_max = None
+        for qi, ri in zip(q_all, res):
+            if np.isfinite(ri) and ri > thresh:
+                run += 1
+                q_run_max = float(qi)
+            else:
+                break
+        if run >= 2:
+            q_lo_masked = q_run_max
+
+    if q_lo_masked is not None:
+        mask_clean = mask & (q > q_lo_masked)
+        if mask_clean.sum() >= 3:
+            r_clean = _fit_trimmed(mask_clean)
+            if r_clean is not None:
+                r_clean['q_lo_masked'] = q_lo_masked
+                return r_clean
+
+    r['q_lo_masked'] = None
     return r
 
 
@@ -1233,8 +1410,21 @@ def _plot_guinier(tc_zoom: list, rows: list, outdir: Path) -> None:
     fig, ax = plt.subplots(figsize=(7, 5), dpi=DPI)
     for (q, I, sig, conc_mg, temp), r, c in zip(
             [s for s, _ in valid], [f for _, f in valid], colors):
-        v = (I > 0) & np.isfinite(I) & np.isfinite(sig) & (q <= r['q_hi'] * 1.5)
-        ax.errorbar(q[v] ** 2, np.log(I[v]), yerr=sig[v] / I[v],
+        q_lm  = r.get('q_lo_masked')
+        v_all = (I > 0) & np.isfinite(I) & np.isfinite(sig) & (q <= r['q_hi'] * 1.5)
+        if q_lm is not None:
+            v_grey = v_all & (q <= q_lm)
+            v_col  = v_all & (q > q_lm)
+        else:
+            v_grey = np.zeros(len(q), dtype=bool)
+            v_col  = v_all
+        # Grey shadow for low-q masked points (aggregation artefacts)
+        if v_grey.any():
+            ax.scatter(q[v_grey] ** 2, np.log(I[v_grey]),
+                       color='lightgray', s=14, zorder=1, alpha=0.65,
+                       linewidths=0)
+        # Coloured points used in fit
+        ax.errorbar(q[v_col] ** 2, np.log(I[v_col]), yerr=sig[v_col] / I[v_col],
                     fmt='.', color=c, ms=3, lw=0.5, alpha=0.5,
                     label=f'TC {conc_mg:g} mg/mL, {temp}')
         q_line = np.linspace(0, r['q_hi'] ** 2 * 1.1, 100)
@@ -1359,12 +1549,14 @@ def analyse_guinier_b2(tc_zoom: list,
     csv_path = outdir / 'guinier_b2.csv'
     with open(csv_path, 'w') as fh:
         fh.write('temp,conc_mg_mL,Rg_A,Rg_err_A,I0,I0_err,'
-                 'qRg_max,q_lo_A,q_hi_A,n_pts,valid\n')
+                 'qRg_max,q_lo_A,q_hi_A,n_pts,valid,q_lo_masked_A\n')
         for r in rows:
+            qlm = r.get('q_lo_masked')
+            qlm_s = f'{float(qlm):.6g}' if qlm is not None else 'nan'
             fh.write(f'{r["temp"]},{r["conc_mg"]:.4f},'
                      f'{_f(r["Rg"])},{_f(r["Rg_err"])},{_f(r["I0"])},{_f(r["I0_err"])},'
                      f'{_f(r["qRg_max"])},{_f(r["q_lo"])},{_f(r["q_hi"])},'
-                     f'{r["n_pts"]},{r["valid"]}\n')
+                     f'{r["n_pts"]},{r["valid"]},{qlm_s}\n')
     print(f'  → {csv_path}')
 
     _plot_guinier(tc_zoom, rows, outdir)
@@ -1603,6 +1795,7 @@ def process_folder(folder: Path,
     plot_stitched_overlay_zoom(stitch_results, stl_dir, datdir=d_stl_zoo)
     plot_stitched_by_temperature(stitch_results, stl_dir, datdir=d_stl)
     plot_stitched_by_sample(stitch_results, stl_dir, datdir=d_stl)
+    plot_conc_norm_suite(stitch_results, stl_dir, datdir=d_stl)
 
     # ── S(q) from zoom-masked stitched data ────────────────────────────────────
     tc_zoom = []
